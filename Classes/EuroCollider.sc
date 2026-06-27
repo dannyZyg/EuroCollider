@@ -13,8 +13,12 @@ EuroSynth {
 	var <isTuned;
 	var randSeed;
 	var <tuningMap;
+	var <tuningBuf;
+	var <bufMinFreq;
+	var <bufMaxFreq;
 	var tunerOscChannel;
 	var tunerDefName;
+	var cmdPeriodFunc;
 
 	*new {|soundIn, cvOut, gateOut, playMonitor=false, negativeVoltage=false|
 		^super.newCopyArgs(
@@ -50,7 +54,11 @@ EuroSynth {
 		cvOut = cvOut ? Bus.audio(Server.default, 1).index;
 
 		this.startControlSynth;
-		CmdPeriod.add({{this.startControlSynth}.defer(0.1)});
+		cmdPeriodFunc = {
+			{this.startControlSynth}.defer(0.1);
+			if(isTuned, {{this.buildBuffer}.defer(0.1)});
+		};
+		CmdPeriod.add(cmdPeriodFunc);
 
 		if(playMonitor, {
 			this.monitor.play;
@@ -120,7 +128,7 @@ EuroSynth {
 		});
 	}
 
-	tune { |baseFreq=55, steps=20, endRange=0.5, negativeSteps=0, minMatch=0.5|
+	tune { |baseFreq=55, steps=20, endRange=0.5, negativeSteps=0, minMatch=0.5, buildBuffer=false, save=false|
 		// prepare tuning procedure
 		if((negativeSteps>0).and(negativeVoltage.not), {
 			"%: Please spawn a EuroSynth which allows for negative voltages when tuning in negative domain".format(this).warn;
@@ -156,7 +164,7 @@ EuroSynth {
 		this.prTuningRoutine(baseFreq, steps, endRange, negativeSteps, minMatch);
 	}
 
-	prTuningRoutine { |baseFreq, steps, endRange, negativeSteps, minMatch|
+	prTuningRoutine { |baseFreq, steps, endRange, negativeSteps, minMatch, buildBuffer, save|
 		Routine({
 			"%: Start tuning".format(this).postln;
 			// tune within one quarter tone (default)
@@ -191,6 +199,8 @@ EuroSynth {
 			}, {
 				"%: Finished Tuning".format(this).postln;
 				isTuned = true;
+				if(buildBuffer, { this.buildBuffer });
+				if(save, { this.saveTuning });
 			});
 		}).play;
 	}
@@ -198,6 +208,60 @@ EuroSynth {
 	resetTuning {
 		tuningMap = ();
 		isTuned = false;
+		tuningBuf.free;
+		tuningBuf = nil;
+		bufMinFreq = nil;
+		bufMaxFreq = nil;
+	}
+
+	prDefaultTuningPath {
+		^Platform.userAppSupportDir +/+ "eurocollider_tuning_soundIn%.archive".format(soundIn);
+	}
+
+	buildBuffer {
+		var tFreqs;
+		if(isTuned.not, {
+			"% is not tuned. Please tune before building buffer.".format(this).warn;
+			^this;
+		});
+		tFreqs = tuningMap.asSortedArray.collect({|i| i[1]});
+		bufMinFreq = tFreqs.minItem.floor.asInteger;
+		bufMaxFreq = tFreqs.maxItem.ceil.asInteger;
+		tuningBuf.free;
+		tuningBuf = Buffer.loadCollection(
+			Server.default,
+			(bufMinFreq, bufMinFreq+1 .. bufMaxFreq).collect({|f| this.freqCv(f)})
+		);
+		"%: Tuning buffer built (% to % Hz, % frames)".format(this, bufMinFreq, bufMaxFreq, bufMaxFreq - bufMinFreq + 1).postln;
+	}
+
+	saveTuning { |path|
+		path = path ? this.prDefaultTuningPath;
+		(
+			tuningMap: tuningMap,
+			isTuned: isTuned,
+			bufMinFreq: bufMinFreq,
+			bufMaxFreq: bufMaxFreq,
+		).writeArchive(path);
+		"%: Tuning saved to %".format(this, path).postln;
+	}
+
+	loadTuning { |path|
+		var data;
+		path = path ? this.prDefaultTuningPath;
+		if(File.exists(path).not, {
+			"%: No tuning file found at %".format(this, path).warn;
+			^this;
+		});
+		data = Object.readArchive(path);
+		tuningMap = data[\tuningMap];
+		isTuned = data[\isTuned];
+		bufMinFreq = data[\bufMinFreq];
+		bufMaxFreq = data[\bufMaxFreq];
+		if(isTuned and: { bufMinFreq.notNil }, {
+			this.buildBuffer(bufMinFreq, bufMaxFreq);
+		});
+		"%: Tuning loaded from %".format(this, path).postln;
 	}
 
 	freqCv {|freq|
@@ -259,7 +323,9 @@ EuroSynth {
 	}
 
 	clear {
+		CmdPeriod.remove(cmdPeriodFunc);
 		controlSynth.free;
+		tuningBuf.free;
 		this.resetTuning;
 		this.monitor.clear;
 	}
